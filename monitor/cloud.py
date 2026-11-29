@@ -199,6 +199,8 @@ def searxng_search(query: str) -> List[SearchHit]:
             continue
         # 有些引擎会把原文抓成一坨 "---title: xxx source: yyy"，这类脏标题丢掉
         dirty = (title.startswith("---")
+                 or re.match(r"^https?://", title)
+                 or re.match(r"^[\w.-]+\.[a-z]{2,}/", title, re.I)
                  or re.match(r"^\s*(title|source|url)\s*:", title, re.I)
                  or chr(10) in title)
         if dirty:
