@@ -163,7 +163,7 @@ def exa_search(query: str) -> List[SearchHit]:
 
 
 SEARXNG_DEFAULT_URL = "http://127.0.0.1:8080"
-SEARXNG_DEFAULT_ENGINES = "360search,sogou,mojeek"
+SEARXNG_DEFAULT_ENGINES = "360search,quark,yandex,mojeek"
 
 
 def _searxng_get(url: str) -> dict:
