@@ -261,7 +261,7 @@ def run_cloud(daily_used: Dict[str, str], *, max_queries: int = 3, enabled: bool
         return report
     keys = _anysearch_keys()
     for query in build_query_plan(daily_used, max_queries):
-        hits
+        hits: List[SearchHit] = []
         notes: List[str] = []
         # 1) Exa 公共 MCP（免 key，高峰期常 429）
         try:
