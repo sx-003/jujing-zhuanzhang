@@ -235,7 +235,7 @@ def fetch(
     opener = urllib.request.build_opener(_SafeRedirect(), _proxy_handler())
     last: Optional[Exception] = None
     last_status = 0
-    retried_429 = False
+    retried_429 = 0
     for attempt in range(retries + 1):
         try:
             req = urllib.request.Request(url, data=body, headers=request_headers, method=method)
@@ -265,14 +265,18 @@ def fetch(
                                    content_type=content_type, truncated=truncated)
         except FetchFailure as exc:
             last = exc
-            if exc.error_type in ("blocked", "missing", "login_wall", "too_large", "config_error", "dns_error"):
+            # 2026-12-11：空响应（"响应体为空"）是站点限流式的瞬时故障，重试一次往往就好，
+            # 之前把它归进 missing 直接 break，导致 crypvu 这类大页面源整轮判死。
+            if exc.error_type in ("blocked", "login_wall", "too_large", "config_error", "dns_error"):
                 break
+            if exc.error_type == "missing" and "响应体为空" not in str(exc):
+                break  # 真 404/410 缺失不重试
         except urllib.error.HTTPError as exc:
             last = exc
             last_status = int(exc.code)
-            if last_status == 429 and not retried_429:
-                # 被限流：按 Retry-After 等一会儿再试一次，最多一次，不无限循环。
-                retried_429 = True
+            if last_status == 429 and retried_429 < 2:
+                # 被限流：按 Retry-After 等一会儿再试，最多两次，不无限循环。
+                retried_429 += 1
                 wait = parse_retry_after(exc.headers.get("Retry-After", "")) if exc.headers else 0.0
                 wait = min(max(wait, 1.0), MAX_RETRY_AFTER)
                 time.sleep(wait)
