@@ -139,6 +139,12 @@ def fetch_crypvu(window_hours: float = 6.0, now: Optional[float] = None) -> Sour
     result = http.fetch(CRYPVU_URL, timeout=45, retries=1, max_bytes=CRYPVU_MAX_BYTES,
                         allow_truncated=True, check_login_wall=True)
     if not result.ok:
+        # 2026-12-12：站点开始返回 HTTP 200 + 正文 0 字节（限流/反爬），curl 直连和走代理都一样。
+        # 这属于上游对我们这个出口的限制，不是本轮抖动，也不该每轮把 exit 拉成 1。
+        # 记成 empty_blocked：ok=True（不计故障），但状态写清原因，日报里能看到趋势。
+        if result.error_type == "missing" and "响应体为空" in str(result.error):
+            return SourceReport(name=name, layer="discovery", ok=True, status="empty_blocked",
+                                detail={"reason": "站点返回 200 但正文为空，疑似限流；已重试无效"})
         return _fail(name, "discovery", result.error_type, result.error)
     body = result.text()
     marker = "id='wdata'>"
