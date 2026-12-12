@@ -633,9 +633,97 @@ def _blockscout_value(item: dict) -> Tuple[float, float]:
     return amount, rate
 
 
+def _blockscout_token_task(symbol: str, address: str, book, prices: Dict[str, float],
+                          cutoff: float) -> Tuple[bool, List[rules.Transfer], str]:
+    """扫一个代币的全网转账流。返回 (是否成功, 条目, 错误标记)。"""
+    url = chains.token_feed_url("ethereum", address)
+    # 2026-12-12：源站间歇 500、偶发 18 秒慢响应。超时压到 10 秒并允许一次重试，
+    # 免得单个慢请求把整轮从 40 秒拖到 8 分钟。
+    result = http.fetch_json(url, timeout=10, retries=1, max_bytes=4_000_000)
+    if not result.ok:
+        return False, [], f"{symbol}:{result.error_type}"
+    found: List[rules.Transfer] = []
+    for entry in (result.json() or {}).get("items", []):
+        ts = _iso_to_ts(entry.get("timestamp", ""))
+        if not ts or ts < cutoff:
+            continue
+        amount, rate = _blockscout_value(entry)
+        if amount <= 0:
+            continue
+        price = rate or _price_for(symbol, prices)
+        from_entity = entry.get("from") or {}
+        to_entity = entry.get("to") or {}
+        from_label = _clean_label(str(from_entity.get("name") or "")) or book.lookup(str(from_entity.get("hash") or ""))
+        to_label = _clean_label(str(to_entity.get("name") or "")) or book.lookup(str(to_entity.get("hash") or ""))
+        tx_hash = str(entry.get("transaction_hash") or "")
+        found.append(rules.Transfer(
+            source="blockscout", chain="ethereum", symbol=symbol, amount=amount, usd=amount * price,
+            from_label=from_label, to_label=to_label, ts=ts,
+            url=chains.explorer_tx_url("ethereum", tx_hash), tx_hash=tx_hash,
+            raw_from=str(from_entity.get("hash") or ""), raw_to=str(to_entity.get("hash") or ""),
+            extra={"note": "blockscout token feed"},
+        ))
+    return True, found, ""
+
+
+def _blockscout_address_task(address: str, book, prices: Dict[str, float],
+                             cutoff: float) -> Tuple[bool, List[rules.Transfer], str]:
+    """扫一个交易所地址的进出台账。返回 (是否成功, 条目, 错误标记)。"""
+    url = chains.address_transfers_url("ethereum", address)
+    result = http.fetch_json(url, timeout=10, retries=1, max_bytes=6_000_000)
+    if not result.ok:
+        return False, [], f"addr:{result.error_type}"
+    found: List[rules.Transfer] = []
+    for entry in (result.json() or {}).get("items", []):
+        if entry.get("type") not in (None, "token_transfer"):
+            continue
+        ts = _iso_to_ts(entry.get("timestamp", ""))
+        if not ts or ts < cutoff:
+            continue
+        amount, rate = _blockscout_value(entry)
+        if amount <= 0:
+            continue
+        token = entry.get("token") or {}
+        symbol = str(token.get("symbol") or "").upper()
+        if not symbol:
+            continue
+        price = rate or _price_for(symbol, prices)
+        from_entity = entry.get("from") or {}
+        to_entity = entry.get("to") or {}
+        from_hash = str(from_entity.get("hash") or "")
+        to_hash = str(to_entity.get("hash") or "")
+        if from_hash.lower() == address:
+            counterparty, inbound = to_entity, False
+        else:
+            counterparty, inbound = from_entity, True
+        counter_hash = str(counterparty.get("hash") or "")
+        counter_label = book.lookup(counter_hash)
+        if not counter_label:
+            counter_label = _clean_label(str(counterparty.get("name") or ""))
+        exchange_label = book.cex.get(address, "")
+        tx_hash = str(entry.get("transaction_hash") or "")
+        found.append(rules.Transfer(
+            source="blockscout", chain="ethereum", symbol=symbol, amount=amount,
+            usd=amount * price,
+            from_label=exchange_label if not inbound else counter_label,
+            to_label=counter_label if inbound else exchange_label,
+            ts=ts, url=chains.explorer_tx_url("ethereum", tx_hash), tx_hash=tx_hash,
+            raw_from=from_hash, raw_to=to_hash,
+            direction_hint=rules.DIR_OUT if inbound else rules.DIR_IN,
+            extra={"note": "blockscout address scan", "exchange_address": address},
+        ))
+    return True, found, ""
+
+
 def fetch_blockscout(book, prices: Dict[str, float], per_round: int = 24,
                      window_hours: float = 6.0, now: Optional[float] = None) -> SourceReport:
-    """Blockscout 直查链上：按代币扫全网转账流，再轮询交易所地址看进出。"""
+    """Blockscout 直查链上：按代币扫全网转账流，再轮询交易所地址看进出。
+
+    2026-12-12 改造：原来 4 个代币 + 最多 24 个地址是**串行**请求（28 次 × 25 秒超时），
+    源站一慢就把单轮拖到 4~8 分钟；现在改并发 + 10 秒超时，单链失败不影响其他链。
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
     name = "blockscout"
     now_ts = now or time.time()
     cutoff = now_ts - window_hours * 3600
@@ -643,85 +731,26 @@ def fetch_blockscout(book, prices: Dict[str, float], per_round: int = 24,
     errors: List[str] = []
     scanned = 0
 
+    tasks = []
     for symbol, address in chains.ETH_TOKENS.items():
-        url = chains.token_feed_url("ethereum", address)
-        result = http.fetch_json(url, timeout=25, retries=1, max_bytes=4_000_000)
-        if not result.ok:
-            errors.append(f"{symbol}:{result.error_type}")
-            continue
-        scanned += 1
-        for entry in (result.json() or {}).get("items", []):
-            ts = _iso_to_ts(entry.get("timestamp", ""))
-            if not ts or ts < cutoff:
-                continue
-            amount, rate = _blockscout_value(entry)
-            if amount <= 0:
-                continue
-            price = rate or _price_for(symbol, prices)
-            usd = amount * price
-            from_entity = entry.get("from") or {}
-            to_entity = entry.get("to") or {}
-            from_label = _clean_label(str(from_entity.get("name") or "")) or book.lookup(str(from_entity.get("hash") or ""))
-            to_label = _clean_label(str(to_entity.get("name") or "")) or book.lookup(str(to_entity.get("hash") or ""))
-            tx_hash = str(entry.get("transaction_hash") or "")
-            items.append(rules.Transfer(
-                source=name, chain="ethereum", symbol=symbol, amount=amount, usd=usd,
-                from_label=from_label, to_label=to_label, ts=ts,
-                url=chains.explorer_tx_url("ethereum", tx_hash), tx_hash=tx_hash,
-                raw_from=str(from_entity.get("hash") or ""), raw_to=str(to_entity.get("hash") or ""),
-                extra={"note": "blockscout token feed"},
-            ))
-
-    # 轮询交易所地址：cex-list 里的以太坊地址，按轮次轮转，覆盖所有所的进出。
+        tasks.append((_blockscout_token_task, (symbol, address, book, prices, cutoff)))
     addresses = sorted(book.cex.keys())
     if addresses:
         start = (int(now_ts // 300) * per_round) % len(addresses)
         for offset in range(min(per_round, len(addresses))):
             address = addresses[(start + offset) % len(addresses)]
-            url = chains.address_transfers_url("ethereum", address)
-            result = http.fetch_json(url, timeout=25, retries=1, max_bytes=6_000_000)
-            if not result.ok:
-                errors.append(f"addr:{result.error_type}")
-                continue
-            scanned += 1
-            for entry in (result.json() or {}).get("items", []):
-                if entry.get("type") not in (None, "token_transfer"):
-                    continue
-                ts = _iso_to_ts(entry.get("timestamp", ""))
-                if not ts or ts < cutoff:
-                    continue
-                amount, rate = _blockscout_value(entry)
-                if amount <= 0:
-                    continue
-                token = entry.get("token") or {}
-                symbol = str(token.get("symbol") or "").upper()
-                if not symbol:
-                    continue
-                price = rate or _price_for(symbol, prices)
-                from_entity = entry.get("from") or {}
-                to_entity = entry.get("to") or {}
-                from_hash = str(from_entity.get("hash") or "")
-                to_hash = str(to_entity.get("hash") or "")
-                if from_hash.lower() == address:
-                    counterparty, inbound = to_entity, False
-                else:
-                    counterparty, inbound = from_entity, True
-                counter_hash = str(counterparty.get("hash") or "")
-                counter_label = book.lookup(counter_hash)
-                if not counter_label:
-                    counter_label = _clean_label(str(counterparty.get("name") or ""))
-                exchange_label = book.cex.get(address, "")
-                tx_hash = str(entry.get("transaction_hash") or "")
-                items.append(rules.Transfer(
-                    source=name, chain="ethereum", symbol=symbol, amount=amount,
-                    usd=amount * price,
-                    from_label=exchange_label if not inbound else counter_label,
-                    to_label=counter_label if inbound else exchange_label,
-                    ts=ts, url=chains.explorer_tx_url("ethereum", tx_hash), tx_hash=tx_hash,
-                    raw_from=from_hash, raw_to=to_hash,
-                    direction_hint=rules.DIR_OUT if inbound else rules.DIR_IN,
-                    extra={"note": "blockscout address scan", "exchange_address": address},
-                ))
+            tasks.append((_blockscout_address_task, (address, book, prices, cutoff)))
+
+    if tasks:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(pool.map(lambda item: item[0](*item[1]), tasks))
+        for ok, found, error in results:
+            if error:
+                errors.append(error)
+            if ok:
+                scanned += 1
+            items.extend(found)
+
     status = "ok" if scanned else "provider_error"
     if scanned and errors:
         status = "ok" if len(errors) < scanned else "provider_error"
