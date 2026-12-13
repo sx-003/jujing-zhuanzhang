@@ -676,7 +676,9 @@ def _blockscout_address_task(address: str, book, prices: Dict[str, float],
                              cutoff: float) -> Tuple[bool, List[rules.Transfer], str]:
     """扫一个交易所地址的进出台账。返回 (是否成功, 条目, 错误标记)。"""
     url = chains.address_transfers_url("ethereum", address)
-    result = http.fetch_json(url, timeout=10, retries=1, max_bytes=6_000_000)
+    # 地址扫描有 24 个请求，不做重试：源站 500 时重试只会把超时叠乘。
+    # 单个地址失败就少一条线索，不影响整体。
+    result = http.fetch_json(url, timeout=10, retries=0, max_bytes=6_000_000)
     if not result.ok:
         return False, [], f"addr:{result.error_type}"
     found: List[rules.Transfer] = []
@@ -748,7 +750,9 @@ def fetch_blockscout(book, prices: Dict[str, float], per_round: int = 24,
             tasks.append((_blockscout_address_task, (address, book, prices, cutoff)))
 
     if tasks:
-        with ThreadPoolExecutor(max_workers=6) as pool:
+        # 2026-12-13：源站慢响应时，6 路并发 + 每路 10 秒×重试，最坏仍要 90~100 秒。
+        # 提到 10 路、地址扫描不重试，夜间单轮从 200+ 秒压回 50 秒内。
+        with ThreadPoolExecutor(max_workers=10) as pool:
             results = list(pool.map(lambda item: item[0](*item[1]), tasks))
         for ok, found, error in results:
             if error:
