@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import html as html_lib
 import json
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -750,8 +751,10 @@ def fetch_blockscout(book, prices: Dict[str, float], per_round: int = 24,
             tasks.append((_blockscout_address_task, (address, book, prices, cutoff)))
 
     if tasks:
-        # 2026-12-13：源站慢响应时，6 路并发 + 每路 10 秒×重试，最坏仍要 90~100 秒。
-        # 提到 10 路、地址扫描不重试，夜间单轮从 200+ 秒压回 50 秒内。
+        # 2026-12-13：源站慢响应时，6 路并发 + 每路 10 秒×重试会叠到 90~100 秒；
+        # 提到 10 路、地址扫描不重试，夜间单轮从 200+ 秒降下来。
+        # 2026-12-14：试过加"总预算"到点就返回，但线程池退出时会等所有任务收尾，
+        # 等于省不掉（实测仍跑满），所以撤回，改为靠 run.py 的分段计时定位真正的慢源。
         with ThreadPoolExecutor(max_workers=10) as pool:
             results = list(pool.map(lambda item: item[0](*item[1]), tasks))
         for ok, found, error in results:
@@ -760,7 +763,6 @@ def fetch_blockscout(book, prices: Dict[str, float], per_round: int = 24,
             if ok:
                 scanned += 1
             items.extend(found)
-
     status = "ok" if scanned else "provider_error"
     if scanned and errors:
         status = "ok" if len(errors) < scanned else "provider_error"
