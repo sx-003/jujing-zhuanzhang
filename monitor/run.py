@@ -172,6 +172,14 @@ def run(*, fixtures: str = "", state_path: str = "state/state.json", report_path
     reports: List[sources.SourceReport] = []
     prices: Dict[str, float] = {}
     price_source = ""
+    def _timed(name, fn, *args):
+        """单源计时：耗时要能看见，否则排查只有"整轮 200 秒"这种没法定位的数字。"""
+        started_at = time.time()
+        try:
+            return name, fn(*args), time.time() - started_at, ""
+        except Exception as exc:  # noqa: BLE001 单源异常不拖垮整轮，但要留痕
+            return name, None, time.time() - started_at, f"{type(exc).__name__}: {exc}"
+
     book = labels.LabelBook()
 
     if fixtures:
@@ -182,34 +190,40 @@ def run(*, fixtures: str = "", state_path: str = "state/state.json", report_path
     else:
         prices, price_source = sources.fetch_prices()
         print(f"行情源：{price_source or '不可用'}｜{len(prices)} 个价格")
+        cex_started = time.time()
         try:
             book.load_cex_list()
         except RuntimeError as exc:
             print(f"cex-list 抓取失败：{exc}", file=sys.stderr)
+        print(f"cex-list 耗时 {time.time() - cex_started:.1f}s")
         cached = book.load_cached_attribution()
         print(f"地址表：cex-list {book.stats['cex']} 条｜wallet-attribution 缓存 "
               f"{book.stats['attribution']} 条（{'有' if cached else '无'}）")
 
+        source_durations = {}
         with ThreadPoolExecutor(max_workers=7) as pool:
-            futures = {
-                "crypvu": pool.submit(sources.fetch_crypvu, fetch_window_hours),
-                "trackwhale": pool.submit(sources.fetch_trackwhale, fetch_window_hours),
-                "whale_alert": pool.submit(sources.fetch_whale_alert, fetch_window_hours),
-                "flashai": pool.submit(sources.fetch_flashai, fetch_window_hours),
-                "coinstrooper": pool.submit(sources.fetch_coinstrooper, fetch_window_hours),
-                "ourscrypto": pool.submit(sources.fetch_ourscrypto, fetch_window_hours),
-                "blockscout": pool.submit(sources.fetch_blockscout, book, prices,
-                                          per_round_addresses, fetch_window_hours),
-            }
-            for name, future in futures.items():
-                try:
-                    reports.append(future.result())
-                except Exception as exc:  # noqa: BLE001 单源异常不拖垮整轮，但要留痕
-                    reports.append(sources._fail(name, "discovery", "provider_error",
-                                                 f"{type(exc).__name__}: {exc}"))
+            futures = [
+                pool.submit(_timed, "crypvu", sources.fetch_crypvu, fetch_window_hours),
+                pool.submit(_timed, "trackwhale", sources.fetch_trackwhale, fetch_window_hours),
+                pool.submit(_timed, "whale_alert", sources.fetch_whale_alert, fetch_window_hours),
+                pool.submit(_timed, "flashai", sources.fetch_flashai, fetch_window_hours),
+                pool.submit(_timed, "coinstrooper", sources.fetch_coinstrooper, fetch_window_hours),
+                pool.submit(_timed, "ourscrypto", sources.fetch_ourscrypto, fetch_window_hours),
+                pool.submit(_timed, "blockscout", sources.fetch_blockscout, book, prices,
+                            per_round_addresses, fetch_window_hours),
+            ]
+            for future in futures:
+                name, report, seconds, error = future.result()
+                source_durations[name] = seconds
+                if report is None:
+                    report = sources._fail(name, "discovery", "provider_error", error)
+                reports.append(report)
 
     for report in reports:
+        took = locals().get("source_durations", {}).get(report.name)
         state_line = f"源 {report.name}：{report.status}｜条目 {len(report.items)}"
+        if took is not None:
+            state_line += f"｜耗时 {took:.1f}s"
         if not report.ok:
             state_line += f"｜{report.error[:120]}"
         print(state_line)
@@ -220,7 +234,9 @@ def run(*, fixtures: str = "", state_path: str = "state/state.json", report_path
         items.extend(report.items)
 
     if not fixtures and not no_cloud:
+        cloud_started = time.time()
         cloud_report = cloud.run_cloud(st.daily_queries, max_queries=max_queries, enabled=True)
+        print(f"云端搜索耗时 {time.time() - cloud_started:.1f}s")
         cloud_items = cloud.hits_to_transfers(cloud_report.hits)
         items.extend(cloud_items)
         print(f"云端搜索：{cloud_report.to_dict()}")
