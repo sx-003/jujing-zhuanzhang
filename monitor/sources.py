@@ -740,15 +740,16 @@ def fetch_blockscout(book, prices: Dict[str, float], per_round: int = 24,
     errors: List[str] = []
     scanned = 0
 
-    tasks = []
-    for symbol, address in chains.ETH_TOKENS.items():
-        tasks.append((_blockscout_token_task, (symbol, address, book, prices, cutoff)))
+    token_tasks = [( _blockscout_token_task, (symbol, address, book, prices, cutoff))
+                   for symbol, address in chains.ETH_TOKENS.items()]
+    address_tasks = []
     addresses = sorted(book.cex.keys())
     if addresses:
         start = (int(now_ts // 300) * per_round) % len(addresses)
         for offset in range(min(per_round, len(addresses))):
             address = addresses[(start + offset) % len(addresses)]
-            tasks.append((_blockscout_address_task, (address, book, prices, cutoff)))
+            address_tasks.append((_blockscout_address_task, (address, book, prices, cutoff)))
+    tasks = token_tasks + address_tasks
 
     if tasks:
         # 2026-12-13：源站慢响应时，6 路并发 + 每路 10 秒×重试会叠到 90~100 秒；
@@ -756,7 +757,21 @@ def fetch_blockscout(book, prices: Dict[str, float], per_round: int = 24,
         # 2026-12-14：试过加"总预算"到点就返回，但线程池退出时会等所有任务收尾，
         # 等于省不掉（实测仍跑满），所以撤回，改为靠 run.py 的分段计时定位真正的慢源。
         with ThreadPoolExecutor(max_workers=10) as pool:
-            results = list(pool.map(lambda item: item[0](*item[1]), tasks))
+            results = list(pool.map(lambda item: item[0](*item[1]), token_tasks))
+            # 2026-12-14：夜间 blockscout 会限流到单个请求几十秒，16 个地址全扫能拖到 200 秒。
+            # 改成"先探 3 个"，全失败就判定源站正在限流，本轮不再扫剩下的地址——
+            # 代币流（主要条目来源）已经先跑完了，少扫几个地址只是少几条进出明细。
+            if address_tasks:
+                probe = address_tasks[:3]
+                probe_results = list(pool.map(lambda item: item[0](*item[1]), probe))
+                results.extend(probe_results)
+                if any(ok for ok, _, _ in probe_results):
+                    rest = address_tasks[3:]
+                    if rest:
+                        results.extend(pool.map(lambda item: item[0](*item[1]), rest))
+                else:
+                    errors.append(f"addr_probe_failed:skip_{len(address_tasks) - 3}"
+                                  if len(address_tasks) > 3 else "addr_probe_failed")
         for ok, found, error in results:
             if error:
                 errors.append(error)
