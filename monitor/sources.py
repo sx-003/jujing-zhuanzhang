@@ -763,15 +763,23 @@ def fetch_blockscout(book, prices: Dict[str, float], per_round: int = 24,
             # 代币流（主要条目来源）已经先跑完了，少扫几个地址只是少几条进出明细。
             if address_tasks:
                 probe = address_tasks[:3]
+                probe_started = time.time()
                 probe_results = list(pool.map(lambda item: item[0](*item[1]), probe))
+                probe_seconds = time.time() - probe_started
                 results.extend(probe_results)
-                if any(ok for ok, _, _ in probe_results):
+                # 2026-12-16：只判"探路是否成功"不够——源站慢但能成功时，探路要 10 秒，
+                # 剩下 13 个地址继续跑，整轮又回到 200 秒。
+                # 所以探路超过 8 秒也视为"源站正在慢"，本轮收手（正常时 3 个并发 <2 秒）。
+                probe_budget = float(os.environ.get("MONITOR_BLOCKSCOUT_PROBE_BUDGET", "8") or 8)
+                slow_probe = probe_seconds > probe_budget
+                if any(ok for ok, _, _ in probe_results) and not slow_probe:
                     rest = address_tasks[3:]
                     if rest:
                         results.extend(pool.map(lambda item: item[0](*item[1]), rest))
+                elif not any(ok for ok, _, _ in probe_results):
+                    errors.append(f"addr_probe_failed:skip_{max(0, len(address_tasks) - 3)}")
                 else:
-                    errors.append(f"addr_probe_failed:skip_{len(address_tasks) - 3}"
-                                  if len(address_tasks) > 3 else "addr_probe_failed")
+                    errors.append(f"addr_probe_slow:{probe_seconds:.0f}s:skip_{max(0, len(address_tasks) - 3)}")
         for ok, found, error in results:
             if error:
                 errors.append(error)
